@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Token Cluster Collapse — LLM Attention Visualization</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a0f;color:#c8c8d0;font-family:'SF Mono',monospace;overflow:hidden;touch-action:none}
+#app{display:flex;flex-direction:column;height:100vh}
+#header{padding:8px 16px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1a1a2e;background:#0d0d14}
+#header h1{font-size:14px;font-weight:600;color:#e0e0ff;letter-spacing:.5px}
+#header .badge{font-size:10px;padding:2px 8px;border:1px solid #333;border-radius:3px;color:#888}
+#controls{padding:6px 16px;display:flex;gap:10px;align-items:center;border-bottom:1px solid #1a1a2e;background:#0d0d14;flex-wrap:nowrap;overflow-x:auto}
+.ctrl{display:flex;align-items:center;gap:4px;font-size:10px}
+.ctrl label{color:#666;white-space:nowrap}
+.ctrl input[type=range]{width:80px;height:3px;-webkit-appearance:none;background:#1a1a2e;border-radius:2px;outline:none}
+.ctrl input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;height:12px;border-radius:50%;background:#4a4aff;cursor:pointer}
+.ctrl select{background:#1a1a2e;color:#aaa;border:1px solid #2a2a3e;padding:2px 6px;font-size:10px;border-radius:3px;font-family:inherit}
+#main{flex:1;position:relative;overflow:hidden}
+canvas{display:block;width:100%;height:100%}
+#hud{position:absolute;bottom:8px;left:8px;font-size:9px;color:#555;display:flex;gap:12px}
+#hud span{background:#0a0a12;padding:3px 6px;border:1px solid #1a1a2e;border-radius:3px}
+#log{position:absolute;top:8px;right:8px;width:200px;max-height:120px;overflow-y:auto;font-size:9px;color:#555}
+#log div{padding:1px 0;border-bottom:1px solid #0d0d12}
+#stress-bar{position:absolute;top:8px;left:50%;transform:translateX(-50%);width:200px;height:6px;background:#0a0a12;border:1px solid #1a1a2e;border-radius:3px;overflow:hidden}
+#stress-fill{height:100%;background:linear-gradient(90deg,#4aff4a,#ffaa00,#ff4444);transition:width .3s;border-radius:3px}
+#stress-label{position:absolute;top:16px;left:50%;transform:translateX(-50%);font-size:9px;color:#666}
+</style>
+</head>
+<body>
+<div id="app">
+<div id="header">
+<h1>TOKEN CLUSTER COLLAPSE</h1>
+<span class="badge">GPT-5.5 • Attention Head Analysis</span>
+</div>
+<div id="controls">
+<div class="ctrl"><label>Clusters:</label><input type="range" id="clusterSlider" min="2" max="12" value="4"><span id="clusterVal">4</span></div>
+<div class="ctrl"><label>Tokens:</label><input type="range" id="tokenSlider" min="10" max="200" value="80"><span id="tokenVal">80</span></div>
+<div class="ctrl"><label>Temp:</label><input type="range" id="tempSlider" min="1" max="10" value="5"><span id="tempVal">0.50</span></div>
+<div class="ctrl"><label>Mode:</label><select id="modeSelect"><option value="0">Cluster View</option><option value="1">Attention Heatmap</option><option value="2">Performance</option><option value="3">Token Flow</option></select></div>
+<div class="ctrl"><label>Speed:</label><select id="speedSelect"><option value="1">1×</option><option value="2">2×</option><option value="5">5×</option></select></div>
+</div>
+<div id="main">
+<canvas id="c"></canvas>
+<div id="stress-bar"><div id="stress-fill" style="width:20%"></div></div>
+<div id="stress-label">CLUSTER STRESS: <span id="stressText">LOW</span></div>
+<div id="hud">
+<span id="hudAcc">ACC: —</span>
+<span id="hudTok">TOKENS: —</span>
+<span id="hudFps">FPS: —</span>
+</div>
+<div id="log"></div>
+</div>
+</div>
+<script>
+const N=132;function seed(n){let s=n;return()=>{s=(s*1103515245+12345)&0x7fffffff;return s/0x7fffffff}}
+const rng=seed(42);
+const cv=document.getElementById('c'),cx=cv.getContext('2d');
+let W,H,dpr=window.devicePixelRatio||1;
+function resize(){W=cv.clientWidth;H=cv.clientHeight;cv.width=W*dpr;cv.height=H*dpr;cx.setTransform(dpr,0,0,dpr,0,0)}
+resize();window.addEventListener('resize',resize);
+const modes=['cluster','heatmap','performance','flow'];let mode=0,speed=1;
+const clusters=()=>+document.getElementById('clusterSlider').value;
+const tokens=()=>+document.getElementById('tokenSlider').value;
+const temp=()=>+document.getElementById('tempSlider').value/10;
+const cSlider=document.getElementById('clusterSlider'),tSlider=document.getElementById('tokenSlider'),tprSlider=document.getElementById('tempSlider');
+cSlider.oninput=()=>document.getElementById('clusterVal').textContent=cSlider.value;
+tSlider.oninput=()=>document.getElementById('tokenVal').textContent=tSlider.value;
+tprSlider.oninput=()=>document.getElementById('tempVal').textContent=temp().toFixed(2);
+document.getElementById('modeSelect').onchange=e=>{mode=+e.target.value};
+document.getElementById('speedSelect').onchange=e=>{speed=+e.target.value};
+let particles=[],clusters_arr=[],perfData=[];
+function initParticles(){
+clusters_arr=[];
+for(let i=0;i<clusters();i++){
+const a=(i/clusters())*Math.PI*2;
+clusters_arr.push({x:W/2+Math.cos(a)*Math.min(W,H)*0.25,y:H/2+Math.sin(a)*Math.min(W,H)*0.25,hue:(i/clusters())*360,radius:25+clusters()*2});
+}
+particles=[];
+const n=tokens();
+for(let i=0;i<n;i++){
+particles.push({x:W/2+(rng()-.5)*W*.6,y:H/2+(rng()-.5)*H*.6,vx:(rng()-.5)*2,vy:(rng()-.5)*2,hue:rng()*360,cluster:-1,size:2+rng()*3,assigned:false,sparkles:[]});
+}
+perfData=[];
+for(let i=1;i<=12;i++) perfData.push({clusters:i,accuracy:0.95-0.04*(i-1)+rng()*0.05,entropy:1+Math.log2(Math.max(1,clusters()))});
+}
+initParticles();
+let logEntries=[];
+function addLog(m){
+logEntries.unshift('['+new Date().toLocaleTimeString()+'] '+m);
+if(logEntries.length>30)logEntries.pop();
+const el=document.getElementById('log');
+el.innerHTML=logEntries.map(e=>'<div>'+e+'</div>').join('');
+}
+function getStress(c){
+if(c<=3)return 0.15;
+if(c<=5)return 0.35;
+if(c<=7)return 0.55;
+if(c<=9)return 0.75;
+return 0.92;
+}
+function getStressLabel(s){
+if(s<0.3)return'LOW';if(s<0.5)return'MODERATE';if(s<0.7)return'HIGH';return'CRITICAL';
+}
+function update(dt){
+const nc=clusters(),nt=tokens();
+while(clusters_arr.length<nc){
+const i=clusters_arr.length;const a=(i/nc)*Math.PI*2;
+clusters_arr.push({x:W/2+Math.cos(a)*Math.min(W,H)*0.25,y:H/2+Math.sin(a)*Math.min(W,H)*0.25,hue:(i/nc)*360,radius:25+nc*2});
+}
+while(clusters_arr.length>nc)clusters_arr.pop();
+while(particles.length<nt){
+particles.push({x:W/2+(rng()-.5)*W*.6,y:H/2+(rng()-.5)*H*.6,vx:(rng()-.5)*2,vy:(rng()-.5)*2,hue:rng()*360,cluster:-1,size:2+rng()*3,assigned:false,sparkles:[]});
+}
+while(particles.length>nt)particles.pop();
+const repel=0.3*speed;
+for(let i=0;i<particles.length;i++){
+const p=particles[i];
+// Attract to nearest cluster
+let best=0,bestD=Infinity;
+for(let j=0;j<clusters_arr.length;j++){
+const c=clusters_arr[j],dx=p.x-c.x,dy=p.y-c.y,d=Math.sqrt(dx*dx+dy*dy);
+if(d<bestD){bestD=d;best=j}
+}
+p.cluster=best;
+const ct=clusters_arr[best];
+const ax=(ct.x-p.x)*0.003*speed;
+const ay=(ct.y-p.y)*0.003*speed;
+p.vx+=ax;
+p.vy+=ay;
+// Repel from other particles
+for(let j=0;j<particles.length;j++){
+if(i===j)continue;
+const o=particles[j],dx=p.x-o.x,dy=p.y-o.y,d=Math.sqrt(dx*dx+dy*dy);
+if(d<20&&d>0){p.vx+=dx/d*repel*0.5;p.vy+=dy/d*repel*0.5}
+}
+p.vx*=0.92;p.vy*=0.92;
+p.x+=p.vx*dt*60;p.y+=p.vy*dt*60;
+// Boundary wrap
+if(p.x<0)p.x=W;if(p.x>W)p.x=0;if(p.y<0)p.y=H;if(p.y>H)p.y=0;
+// Sparkles
+if(Math.random()<0.02*speed){
+p.sparkles.push({x:p.x,y:p.y,vx:(rng()-.5)*3,vy:(rng()-.5)*3,life:20+Math.random()*10});
+}
+for(let s=p.sparkles.length-1;s>=0;s--){
+const sp=p.sparkles[s];
+sp.x+=sp.vx;sp.y+=sp.vy;sp.life-=speed;
+if(sp.life<=0)p.sparkles.splice(s,1);
+}
+}
+// Update performance data
+if(perfData.length<12){
+for(let i=0;i<12;i++) perfData[i]={clusters:i+1,accuracy:0.95-0.04*i+rng()*0.05,entropy:1+Math.log2(i+1)};
+}
+const stress=getStress(nc);
+document.getElementById('stress-fill').style.width=(stress*100)+'%';
+document.getElementById('stressText').textContent=getStressLabel(stress);
+}
+let lastTime=0,frames=0,fps=0,lastFpsTime=0;
+function draw(time){
+requestAnimationFrame(draw);
+const dt=Math.min((time-lastTime)/1000,0.05);lastTime=time;
+frames++;
+if(time-lastFpsTime>500){fps=Math.round(frames/((time-lastFpsTime)/1000));frames=0;lastFpsTime=time;
+document.getElementById('hudFps').textContent='FPS: '+fps;
+document.getElementById('hudAcc').textContent='ACC: '+(0.95-0.04*(clusters()-1)*0.9).toFixed(3);
+document.getElementById('hudTok').textContent='TOKENS: '+particles.length;
+}
+update(dt);
+cx.fillStyle='#0a0a0f';cx.fillRect(0,0,W,H);
+// Grid
+cx.strokeStyle='#111118';cx.lineWidth=0.5;
+const gs=40;
+for(let x=0;x<W;x+=gs){cx.beginPath();cx.moveTo(x,0);cx.lineTo(x,H);cx.stroke()}
+for(let y=0;y<H;y+=gs){cx.beginPath();cx.moveTo(0,y);cx.lineTo(W,y);cx.stroke()}
+if(mode===0)drawCluster();
+else if(mode===1)drawHeatmap();
+else if(mode===2)drawPerformance();
+else drawFlow();
+}
+function drawCluster(){
+cx.globalAlpha=0.3;
+// Draw cluster connections
+cx.strokeStyle='rgba(74,74,255,0.08)';cx.lineWidth=0.5;
+for(let i=0;i<clusters_arr.length;i++){
+for(let j=i+1;j<clusters_arr.length;j++){
+cx.beginPath();cx.moveTo(clusters_arr[i].x,clusters_arr[i].y);cx.lineTo(clusters_arr[j].x,clusters_arr[j].y);cx.stroke();
+}}
+cx.globalAlpha=1;
+// Draw cluster attractors
+for(let i=0;i<clusters_arr.length;i++){
+const c=clusters_arr[i],stress=getStress(clusters_arr.length);
+const pulse=Math.sin(Date.now()*0.003+i)*3;
+const r=c.radius+pulse;
+// Outer glow
+const g=cx.createRadialGradient(c.x,c.y,0,c.x,c.y,r*3);
+g.addColorStop(0,'hsla('+c.hue+',80%,60%,0.15)');
+g.addColorStop(1,'hsla('+c.hue+',80%,60%,0)');
+cx.fillStyle=g;cx.beginPath();cx.arc(c.x,c.y,r*3,0,Math.PI*2);cx.fill();
+// Core
+cx.fillStyle='hsla('+c.hue+',80%,60%,0.6)';
+cx.beginPath();cx.arc(c.x,c.y,r,0,Math.PI*2);cx.fill();
+cx.strokeStyle='hsla('+c.hue+',80%,60%,0.8)';cx.lineWidth=1.5;cx.stroke();
+cx.fillStyle='#fff';cx.font='10px monospace';cx.textAlign='center';cx.fillText('H'+(i+1),c.x,c.y+4);
+}
+// Draw particles
+for(let i=0;i<particles.length;i++){
+const p=particles[i];
+if(p.cluster>=0){
+const c=clusters_arr[p.cluster];
+const dx=p.x-c.x,dy=p.y-c.y,d=Math.sqrt(dx*dx+dy*dy);
+if(d<5){
+for(let s=p.sparkles.length-1;s>=0;s--){
+const sp=p.sparkles[s];cx.fillStyle='hsla('+c.hue+',80%,60%,'+sp.life/30+')';cx.beginPath();cx.arc(sp.x,sp.y,1,0,Math.PI*2);cx.fill();
+}
+}
+}
+cx.fillStyle='hsla('+p.hue+',70%,60%,0.7)';cx.beginPath();cx.arc(p.x,p.y,p.size,0,Math.PI*2);cx.fill();
+// Trail
+cx.strokeStyle='hsla('+p.hue+',70%,60%,0.1)';cx.lineWidth=p.size*0.5;cx.beginPath();cx.moveTo(p.x,p.y);cx.lineTo(p.x-p.vx*8,p.y-p.vy*8);cx.stroke();
+}
+// Collapse warning
+if(getStress(clusters_arr.length)>0.5){
+cx.fillStyle='rgba(255,60,60,0.05)';cx.fillRect(0,0,W,H);
+}
+}
+function drawHeatmap(){
+const hc=Math.min(clusters_arr.length,12);
+const cellW=W*0.55/hc,cellH=H*0.75/hc;
+const ox=W*0.225,oy=H*0.125;
+cx.fillStyle='#666';cx.font='9px monospace';cx.textAlign='center';
+cx.fillText('Attention Heads',ox+cellW*hc/2,oy-8);
+cx.fillText('Heads ↓',ox-15,oy+cellH*hc/2);
+for(let i=0;i<hc;i++){
+cx.fillStyle='#888';cx.textAlign='right';cx.fillText('H'+(i+1),ox-4,oy+i*cellH+cellH/2+3);
+cx.fillStyle='#888';cx.textAlign='center';cx.fillText('H'+(i+1),ox+i*cellW+cellW/2,oy+cellH*hc+12);
+for(let j=0;j<hc;j++){
+const a=Math.abs(i-j)===0?0.8+Math.random()*0.2:(0.05+Math.random()*0.15)*(1-getStress(clusters_arr.length)*0.7);
+const hue=i===j?40:(clusters_arr[i].hue+clusters_arr[j].hue)/2;
+cx.fillStyle='hsla('+hue+',70%,50%,'+a+')';
+cx.fillRect(ox+i*cellW,oy+j*cellH,cellW-1,cellH-1);
+if(i===j){cx.strokeStyle='#ff0';cx.lineWidth=1;cx.strokeRect(ox+i*cellW,oy+j*cellH,cellW-1,cellH-1)}
+}
+}
+// Legend
+cx.fillStyle='#555';cx.font='9px monospace';cx.textAlign='left';
+cx.fillText('Heat intensity shows attention weight. Diagonal = self-attention.',ox+cellW*hc+10,oy+20);
+cx.fillText('Collapse: high clustering reduces off-diagonal attention.',ox+cellW*hc+10,oy+35);
+}
+function drawPerformance(){
+const pw=W*0.6,ph=H*0.6;
+const ox=W*0.2,p1y=H*0.15;
+// Axes
+cx.strokeStyle='#333';cx.lineWidth=1;
+cx.beginPath();cx.moveTo(ox,p1y);cx.lineTo(ox,p1y+ph);cx.lineTo(ox+pw,p1y+ph);cx.stroke();
+cx.fillStyle='#666';cx.font='9px monospace';cx.textAlign='center';
+cx.fillText('Number of Clusters →',ox+pw/2,p1y+ph+20);
+cx.save();cx.translate(ox-30,p1y+ph/2);cx.rotate(-Math.PI/2);cx.fillText('Performance →',0,0);cx.restore();
+cx.textAlign='right';
+for(let i=0;i<=10;i++){
+const y=p1y+ph*(1-i/10);
+cx.fillStyle='#333';cx.fillText((1-i*0.1).toFixed(1),ox-4,y+3);
+cx.strokeStyle='#1a1a2e';cx.beginPath();cx.moveTo(ox,y);cx.lineTo(ox+pw,y);cx.stroke();
+}
+cx.textAlign='center';
+for(let i=1;i<=12;i++){
+const x=ox+pw*i/12;
+cx.fillStyle='#333';cx.fillText(i,x,p1y+ph+14);
+}
+// Accuracy line
+cx.strokeStyle='#4aff4a';cx.lineWidth=2;cx.beginPath();
+for(let i=0;i<perfData.length;i++){
+const x=ox+pw*perfData[i].clusters/12;
+const y=p1y+ph*(1-perfData[i].accuracy);
+if(i===0)cx.moveTo(x,y);else cx.lineTo(x,y);
+}
+cx.stroke();
+// Entropy line
+cx.strokeStyle='#ff8844';cx.lineWidth=2;cx.setLineDash([4,4]);cx.beginPath();
+for(let i=0;i<perfData.length;i++){
+const x=ox+pw*perfData[i].clusters/12;
+const y=p1y+ph*(1-perfData[i].entropy/5);
+if(i===0)cx.moveTo(x,y);else cx.lineTo(x,y);
+}
+cx.stroke();cx.setLineDash([]);
+// Points
+for(let i=0;i<perfData.length;i++){
+const x=ox+pw*perfData[i].clusters/12;
+const y=p1y+ph*(1-perfData[i].accuracy);
+cx.fillStyle='#4aff4a';cx.beginPath();cx.arc(x,y,4,0,Math.PI*2);cx.fill();
+}
+// Legend
+cx.fillStyle='#4aff4a';cx.font='9px monospace';cx.textAlign='left';
+cx.fillText('— Accuracy',ox+pw+10,p1y+10);
+cx.fillStyle='#ff8844';cx.fillText('— Entropy (scale)',ox+pw+10,p1y+25);
+}
+function drawFlow(){
+// Show token generation flow through cluster pipeline
+const stages=['Input','Tokenize','Attention','KV-Cache','Output'];
+const sw=W/stages;
+cx.fillStyle='#666';cx.font='9px monospace';cx.textAlign='center';
+for(let i=0;i<stages.length;i++){
+const x=sw*(i+0.5);
+cx.fillText(stages[i],x,20);
+cx.strokeStyle='#333';cx.lineWidth=1;cx.beginPath();cx.moveTo(x,30);cx.lineTo(x,H-30);cx.stroke();
+}
+// Flow particles through stages
+cx.fillStyle='#333';cx.font='8px monospace';cx.textAlign='center';
+for(let i=0;i<particles.length;i++){
+const p=particles[i];
+const t=((Date.now()*0.001*speed+i*0.5)%1);
+const stage=Math.min(Math.floor(t*stages.length),stages.length-1);
+const x=sw*(stage+0.5)+Math.sin(Date.now()*0.01+i)*10;
+const y=H*0.3+(p.cluster/clusters())*(H*0.4);
+cx.fillStyle='hsla('+p.hue+',70%,60%,0.6)';
+cx.beginPath();cx.arc(x,y,p.size*0.7,0,Math.PI*2);cx.fill();
+if(i%20===0){cx.fillStyle='#444';cx.fillText(p.cluster+'→'+(p.cluster+1)%clusters(),x,y-10);}
+}
+// Cluster labels
+for(let i=0;i<clusters_arr.length;i++){
+const c=clusters_arr[i];
+const y=H*0.3+(i/clusters())*(H*0.4);
+cx.fillStyle='hsla('+c.hue+',60%,50%,0.3)';cx.font='8px monospace';cx.textAlign='left';
+cx.fillText('Cluster '+(i+1),10,y+4);
+}
+}
+requestAnimationFrame(draw);
+addLog('Token Cluster Collapse initialized');
+addLog('GPT-5.5 attention head analysis loaded');
+addLog('Drag particles or adjust sliders to interact');
+</script>
+</body>
+</html>
